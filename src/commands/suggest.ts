@@ -2,6 +2,30 @@ import { fetchProducts } from "../client.ts";
 import type { Product, ProductVariant } from "../types.ts";
 
 const DEFAULT_SERVINGS = 7;
+const DEFAULT_MIN_CAL = 1000;
+
+type CalorieRule = { keywords: string[]; calories: number };
+
+const CALORIE_RULES: CalorieRule[] = [
+  { keywords: ["curry", "butter chicken", "biryani", "pad thai", "noodles"], calories: 650 },
+  { keywords: ["lasagne", "pasta", "ragu", "meatballs"], calories: 600 },
+  { keywords: ["pie", "tart", "pizza", "quesadilla", "flatbread"], calories: 550 },
+  { keywords: ["kofta", "sausage roll", "fritter", "bites", "bao"], calories: 500 },
+  { keywords: ["fish", "barramundi", "salmon", "prawn"], calories: 450 },
+  { keywords: ["soup"], calories: 350 },
+];
+
+const DEFAULT_CALORIES = 550;
+
+function estimateCalories(title: string): number {
+  const lower = title.toLowerCase();
+  for (const rule of CALORIE_RULES) {
+    for (const keyword of rule.keywords) {
+      if (lower.includes(keyword)) return rule.calories;
+    }
+  }
+  return DEFAULT_CALORIES;
+}
 
 function isMeal(product: Product): boolean {
   const lower = product.title.toLowerCase();
@@ -41,6 +65,7 @@ type ScoredProduct = {
   variant: ProductVariant;
   servings: number;
   weight: number;
+  caloriesPerServing: number;
 };
 
 function scoreProducts(available: Product[]): ScoredProduct[] {
@@ -56,6 +81,7 @@ function scoreProducts(available: Product[]): ScoredProduct[] {
       variant,
       servings: parseServings(variant),
       weight,
+      caloriesPerServing: estimateCalories(product.title),
     });
   }
   return scored;
@@ -75,9 +101,18 @@ type PickedMeal = {
   product: Product;
   variant: ProductVariant;
   servings: number;
+  caloriesPerServing: number;
 };
 
-function pickMeals(scored: ScoredProduct[], target: number): PickedMeal[] {
+function currentDailyCal(picked: PickedMeal[], days: number): number {
+  let totalCal = 0;
+  for (const meal of picked) {
+    totalCal += meal.caloriesPerServing * meal.servings;
+  }
+  return totalCal / days;
+}
+
+function pickMeals(scored: ScoredProduct[], target: number, minCalPerDay: number): PickedMeal[] {
   const pool = buildWeightedPool(scored);
   const picked: PickedMeal[] = [];
   const seenIds = new Set<number>();
@@ -91,24 +126,20 @@ function pickMeals(scored: ScoredProduct[], target: number): PickedMeal[] {
     pool[j] = pool[i]!;
   }
 
-  // First pass: prefer serves-1 and serves-2 to avoid overshooting
-  // Sort candidates by serving size ascending so smaller meals get picked first when close to target
+  // Deduplicate by product id, preserving shuffle order
   const candidates: ScoredProduct[] = [];
   for (const item of shuffledPool) {
     if (seenIds.has(item.product.id)) continue;
-    if (!seenIds.has(item.product.id)) {
-      seenIds.add(item.product.id);
-      candidates.push(item);
-    }
+    seenIds.add(item.product.id);
+    candidates.push(item);
   }
 
-  // Shuffle candidates (already randomized by weighted pool shuffle)
-  // Pick meals, preferring not to overshoot
   const remaining = [...candidates];
   seenIds.clear();
 
   while (totalServings < target && remaining.length > 0) {
     const gap = target - totalServings;
+    const needsMoreCal = currentDailyCal(picked, 7) < minCalPerDay && picked.length > 0;
 
     // Find best candidate: exact fit > smaller than gap > smallest overshoot
     let bestIdx = -1;
@@ -119,8 +150,11 @@ function pickMeals(scored: ScoredProduct[], target: number): PickedMeal[] {
       if (seenIds.has(item.product.id)) continue;
       const overshoot = item.servings - gap;
       // Prefer exact fit (0), then undershoot (negative), then small overshoot
-      // But add randomness within similar scores to get variety
-      const score = overshoot <= 0 ? overshoot : overshoot * 2;
+      let score = overshoot <= 0 ? overshoot : overshoot * 2;
+      // When below min-cal target, boost higher-calorie meals
+      if (needsMoreCal) {
+        score -= item.caloriesPerServing / 100;
+      }
       if (score < bestScore) {
         bestScore = score;
         bestIdx = i;
@@ -135,6 +169,7 @@ function pickMeals(scored: ScoredProduct[], target: number): PickedMeal[] {
       product: chosen.product,
       variant: chosen.variant,
       servings: chosen.servings,
+      caloriesPerServing: chosen.caloriesPerServing,
     });
     totalServings += chosen.servings;
     remaining.splice(bestIdx, 1);
@@ -158,23 +193,35 @@ function ensureNewItem(picked: PickedMeal[], scored: ScoredProduct[]): PickedMea
     product: randomNew.product,
     variant: randomNew.variant,
     servings: randomNew.servings,
+    caloriesPerServing: randomNew.caloriesPerServing,
   };
   return result;
 }
 
-export async function suggestCommand(args: string[]): Promise<void> {
-  let target = DEFAULT_SERVINGS;
+function parseFlag(args: string[], flag: string, fallback: number): number {
+  const idx = args.indexOf(flag);
+  if (idx !== -1 && args[idx + 1]) {
+    return parseInt(args[idx + 1]!, 10);
+  }
+  return fallback;
+}
 
-  // Parse --servings N flag or positional arg
-  const servingsIdx = args.indexOf("--servings");
-  if (servingsIdx !== -1 && args[servingsIdx + 1]) {
-    target = parseInt(args[servingsIdx + 1]!, 10);
-  } else if (args[0] && !args[0].startsWith("--")) {
+export async function suggestCommand(args: string[]): Promise<void> {
+  let target = parseFlag(args, "--servings", DEFAULT_SERVINGS);
+  const minCalPerDay = parseFlag(args, "--min-cal", DEFAULT_MIN_CAL);
+
+  // Positional arg fallback for servings
+  if (!args.includes("--servings") && args[0] && !args[0].startsWith("--")) {
     target = parseInt(args[0], 10);
   }
 
   if (isNaN(target) || target < 1) {
     console.error("Invalid servings target.");
+    process.exit(1);
+  }
+
+  if (isNaN(minCalPerDay) || minCalPerDay < 0) {
+    console.error("Invalid --min-cal value.");
     process.exit(1);
   }
 
@@ -194,15 +241,17 @@ export async function suggestCommand(args: string[]): Promise<void> {
   }
 
   const scored = scoreProducts(available);
-  let picked = pickMeals(scored, target);
+  let picked = pickMeals(scored, target, minCalPerDay);
   picked = ensureNewItem(picked, scored);
 
   let totalServings = 0;
   let totalPrice = 0;
+  let totalCalories = 0;
 
   for (const meal of picked) {
     totalServings += meal.servings;
     totalPrice += parseFloat(meal.variant.price);
+    totalCalories += meal.caloriesPerServing * meal.servings;
   }
 
   console.log(`\n\x1b[1mWeekly Suggestion\x1b[0m (${target} servings target)\n`);
@@ -216,9 +265,12 @@ export async function suggestCommand(args: string[]): Promise<void> {
     const tagStr = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
     const titleHasServing = /serves\s+\d+/i.test(meal.product.title);
     const servingStr = meal.servings > 1 && !titleHasServing ? ` (serves ${meal.servings})` : "";
+    const calStr = `\x1b[2m~${meal.caloriesPerServing} cal/serve\x1b[0m`;
 
-    console.log(`  ${meal.product.title}${servingStr}  $${price.toFixed(2)}${tagStr}  \x1b[2m#${meal.variant.id}\x1b[0m`);
+    console.log(`  ${meal.product.title}${servingStr}  $${price.toFixed(2)}  ${calStr}${tagStr}  \x1b[2m#${meal.variant.id}\x1b[0m`);
   }
 
-  console.log(`\n  \x1b[1mTotal: ${totalServings} servings across ${picked.length} meals — $${totalPrice.toFixed(2)}\x1b[0m\n`);
+  const dailyCal = Math.round(totalCalories / 7);
+  console.log(`\n  \x1b[1mTotal: ${totalServings} servings across ${picked.length} meals — $${totalPrice.toFixed(2)}\x1b[0m`);
+  console.log(`  \x1b[1mEst. ${totalCalories} cal total — ~${dailyCal} cal/day\x1b[0m\n`);
 }

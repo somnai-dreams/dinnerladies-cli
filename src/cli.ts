@@ -27,6 +27,7 @@ Options:
   add <id|name> [qty]  Add by variant ID or search term
   remove <id|name>     Remove by variant ID or search term
   suggest [--servings N] Fill N dinner slots based on serving sizes (default: 7)
+  suggest [--min-cal N]  Minimum daily calories target (default: 1000)
   auth                 Auto-extract cookies from Chrome
   auth --cookies "..." Manually provide cookie string
 
