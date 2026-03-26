@@ -26,7 +26,7 @@ Options:
   menu --search <term> Search menu by name
   add <id|name> [qty]  Add by variant ID or search term
   remove <id|name>     Remove by variant ID or search term
-  suggest [count]      Suggest N meals (default: 7)
+  suggest [--servings N] Fill N dinner slots based on serving sizes (default: 7)
   auth                 Auto-extract cookies from Chrome
   auth --cookies "..." Manually provide cookie string
 
@@ -38,7 +38,7 @@ Examples:
   dinnerladies add 52606566269292 2
   dinnerladies cart
   dinnerladies remove "butter chicken"
-  dinnerladies suggest 5
+  dinnerladies suggest --servings 10
   dinnerladies auth
 `.trim();
 

@@ -1,18 +1,30 @@
 import { fetchProducts } from "../client.ts";
-import type { Product } from "../types.ts";
+import type { Product, ProductVariant } from "../types.ts";
 
-const MEALS_PER_WEEK = 7;
+const DEFAULT_SERVINGS = 7;
 
 function isMeal(product: Product): boolean {
-  // Exclude bundles/boxes and gift cards based on title patterns
   const lower = product.title.toLowerCase();
   if (lower.includes("box for")) return false;
   if (lower.includes("gift card")) return false;
   if (lower.includes("voucher")) return false;
-  // Exclude sides/desserts that aren't main meals (heuristic: low price < $10)
   const firstVariant = product.variants[0];
   if (firstVariant && parseFloat(firstVariant.price) < 8) return false;
   return true;
+}
+
+function parseServings(variant: ProductVariant): number {
+  // Match "Serves N" or "Serves N-M" (use lower bound) or "Serves N (as a side)"
+  const match = variant.title.match(/serves\s+(\d+)/i);
+  if (match) return parseInt(match[1]!, 10);
+  // "Individual" = 1 serving
+  if (variant.title.toLowerCase() === "individual") return 1;
+  // Default Title or unrecognized = 1 serving
+  return 1;
+}
+
+function getAvailableVariant(product: Product): ProductVariant | undefined {
+  return product.variants.find((v) => v.available);
 }
 
 function shuffle(arr: Product[]): Product[] {
@@ -24,8 +36,147 @@ function shuffle(arr: Product[]): Product[] {
   return shuffled;
 }
 
+type ScoredProduct = {
+  product: Product;
+  variant: ProductVariant;
+  servings: number;
+  weight: number;
+};
+
+function scoreProducts(available: Product[]): ScoredProduct[] {
+  const scored: ScoredProduct[] = [];
+  for (const product of available) {
+    const variant = getAvailableVariant(product);
+    if (!variant) continue;
+    const isBestSeller = product.tags.includes("Best Seller") || product.tags.includes("Best Sellers");
+    const isNew = product.tags.includes("New");
+    const weight = isBestSeller ? 3 : isNew ? 2 : 1;
+    scored.push({
+      product,
+      variant,
+      servings: parseServings(variant),
+      weight,
+    });
+  }
+  return scored;
+}
+
+function buildWeightedPool(scored: ScoredProduct[]): ScoredProduct[] {
+  const pool: ScoredProduct[] = [];
+  for (const item of scored) {
+    for (let i = 0; i < item.weight; i++) {
+      pool.push(item);
+    }
+  }
+  return pool;
+}
+
+type PickedMeal = {
+  product: Product;
+  variant: ProductVariant;
+  servings: number;
+};
+
+function pickMeals(scored: ScoredProduct[], target: number): PickedMeal[] {
+  const pool = buildWeightedPool(scored);
+  const picked: PickedMeal[] = [];
+  const seenIds = new Set<number>();
+  let totalServings = 0;
+
+  // Shuffle to randomize picks
+  const shuffledPool: ScoredProduct[] = [];
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    shuffledPool.push(pool[j]!);
+    pool[j] = pool[i]!;
+  }
+
+  // First pass: prefer serves-1 and serves-2 to avoid overshooting
+  // Sort candidates by serving size ascending so smaller meals get picked first when close to target
+  const candidates: ScoredProduct[] = [];
+  for (const item of shuffledPool) {
+    if (seenIds.has(item.product.id)) continue;
+    if (!seenIds.has(item.product.id)) {
+      seenIds.add(item.product.id);
+      candidates.push(item);
+    }
+  }
+
+  // Shuffle candidates (already randomized by weighted pool shuffle)
+  // Pick meals, preferring not to overshoot
+  const remaining = [...candidates];
+  seenIds.clear();
+
+  while (totalServings < target && remaining.length > 0) {
+    const gap = target - totalServings;
+
+    // Find best candidate: exact fit > smaller than gap > smallest overshoot
+    let bestIdx = -1;
+    let bestScore = Infinity;
+
+    for (let i = 0; i < remaining.length; i++) {
+      const item = remaining[i]!;
+      if (seenIds.has(item.product.id)) continue;
+      const overshoot = item.servings - gap;
+      // Prefer exact fit (0), then undershoot (negative), then small overshoot
+      // But add randomness within similar scores to get variety
+      const score = overshoot <= 0 ? overshoot : overshoot * 2;
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx === -1) break;
+
+    const chosen = remaining[bestIdx]!;
+    seenIds.add(chosen.product.id);
+    picked.push({
+      product: chosen.product,
+      variant: chosen.variant,
+      servings: chosen.servings,
+    });
+    totalServings += chosen.servings;
+    remaining.splice(bestIdx, 1);
+  }
+
+  return picked;
+}
+
+function ensureNewItem(picked: PickedMeal[], scored: ScoredProduct[]): PickedMeal[] {
+  const hasNew = picked.some((m) => m.product.tags.includes("New"));
+  if (hasNew || picked.length === 0) return picked;
+
+  const pickedIds = new Set(picked.map((m) => m.product.id));
+  const newItems = scored.filter((s) => s.product.tags.includes("New") && !pickedIds.has(s.product.id));
+  if (newItems.length === 0) return picked;
+
+  const randomNew = newItems[Math.floor(Math.random() * newItems.length)]!;
+  // Replace the last item
+  const result = [...picked];
+  result[result.length - 1] = {
+    product: randomNew.product,
+    variant: randomNew.variant,
+    servings: randomNew.servings,
+  };
+  return result;
+}
+
 export async function suggestCommand(args: string[]): Promise<void> {
-  const count = args[0] ? parseInt(args[0], 10) : MEALS_PER_WEEK;
+  let target = DEFAULT_SERVINGS;
+
+  // Parse --servings N flag or positional arg
+  const servingsIdx = args.indexOf("--servings");
+  if (servingsIdx !== -1 && args[servingsIdx + 1]) {
+    target = parseInt(args[servingsIdx + 1]!, 10);
+  } else if (args[0] && !args[0].startsWith("--")) {
+    target = parseInt(args[0], 10);
+  }
+
+  if (isNaN(target) || target < 1) {
+    console.error("Invalid servings target.");
+    process.exit(1);
+  }
 
   const result = await fetchProducts();
   if (!result.ok) {
@@ -42,55 +193,32 @@ export async function suggestCommand(args: string[]): Promise<void> {
     return;
   }
 
-  // Score products: bestsellers get weight 3, new items get weight 2, others get 1
-  const weighted: Product[] = [];
-  for (const p of available) {
-    const isBestSeller = p.tags.includes("Best Seller") || p.tags.includes("Best Sellers");
-    const isNew = p.tags.includes("New");
-    const weight = isBestSeller ? 3 : isNew ? 2 : 1;
-    for (let i = 0; i < weight; i++) {
-      weighted.push(p);
-    }
+  const scored = scoreProducts(available);
+  let picked = pickMeals(scored, target);
+  picked = ensureNewItem(picked, scored);
+
+  let totalServings = 0;
+  let totalPrice = 0;
+
+  for (const meal of picked) {
+    totalServings += meal.servings;
+    totalPrice += parseFloat(meal.variant.price);
   }
 
-  // Shuffle and deduplicate to pick unique meals
-  const shuffled = shuffle(weighted);
-  const picked: Product[] = [];
-  const seenIds = new Set<number>();
+  console.log(`\n\x1b[1mWeekly Suggestion\x1b[0m (${target} servings target)\n`);
 
-  for (const p of shuffled) {
-    if (seenIds.has(p.id)) continue;
-    seenIds.add(p.id);
-    picked.push(p);
-    if (picked.length >= count) break;
-  }
-
-  // Ensure at least one new item if available
-  const hasNew = picked.some((p) => p.tags.includes("New"));
-  if (!hasNew) {
-    const newItems = available.filter((p) => p.tags.includes("New") && !seenIds.has(p.id));
-    if (newItems.length > 0 && picked.length > 0) {
-      const randomNew = newItems[Math.floor(Math.random() * newItems.length)]!;
-      picked[picked.length - 1] = randomNew;
-    }
-  }
-
-  console.log(`\n\x1b[1mWeekly Suggestion\x1b[0m (${picked.length} meals)\n`);
-
-  let total = 0;
-  for (const product of picked) {
-    const variant = product.variants.find((v) => v.available);
-    const price = variant ? parseFloat(variant.price) : 0;
-    total += price;
-
+  for (const meal of picked) {
+    const price = parseFloat(meal.variant.price);
     const tags: string[] = [];
-    if (product.tags.includes("New")) tags.push("\x1b[32mNEW\x1b[0m");
-    if (product.tags.includes("Best Seller") || product.tags.includes("Best Sellers")) tags.push("\x1b[33mBEST SELLER\x1b[0m");
-    if (product.tags.includes("Vegetarian")) tags.push("\x1b[36mVEG\x1b[0m");
+    if (meal.product.tags.includes("New")) tags.push("\x1b[32mNEW\x1b[0m");
+    if (meal.product.tags.includes("Best Seller") || meal.product.tags.includes("Best Sellers")) tags.push("\x1b[33mBEST SELLER\x1b[0m");
+    if (meal.product.tags.includes("Vegetarian")) tags.push("\x1b[36mVEG\x1b[0m");
     const tagStr = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+    const titleHasServing = /serves\s+\d+/i.test(meal.product.title);
+    const servingStr = meal.servings > 1 && !titleHasServing ? ` (serves ${meal.servings})` : "";
 
-    console.log(`  ${product.title}  $${price.toFixed(2)}${tagStr}  \x1b[2m#${variant?.id ?? product.id}\x1b[0m`);
+    console.log(`  ${meal.product.title}${servingStr}  $${price.toFixed(2)}${tagStr}  \x1b[2m#${meal.variant.id}\x1b[0m`);
   }
 
-  console.log(`\n  \x1b[1mEstimated total: $${total.toFixed(2)}\x1b[0m\n`);
+  console.log(`\n  \x1b[1mTotal: ${totalServings} servings across ${picked.length} meals — $${totalPrice.toFixed(2)}\x1b[0m\n`);
 }
