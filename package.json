@@ -1,0 +1,9 @@
+{
+  "name": "dinnerladies-cli",
+  "module": "src/cli.ts",
+  "type": "module",
+  "private": true,
+  "bin": { "dinnerladies": "src/cli.ts" },
+  "devDependencies": { "@types/bun": "latest" },
+  "peerDependencies": { "typescript": "^5" }
+}
