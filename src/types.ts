@@ -127,6 +127,24 @@ export type CookieStore = {
 
 export type ProductTag = "New" | "Best Seller" | "Best Sellers" | "Vegetarian" | "Microwavable";
 
+export type NutritionData = {
+  energyKj: number;
+  calories: number;
+  proteinG: number;
+  fatG: number;
+  carbG: number;
+  sodiumMg: number;
+  servingSizeG: number;
+};
+
+export type NutritionCache = Record<string, NutritionData | null>;
+
+export type Preferences = {
+  exclude: string[];
+  prefer: string[];
+  maxBudget: number | null;
+};
+
 export type OrderItem = {
   title: string;
   quantity: number;

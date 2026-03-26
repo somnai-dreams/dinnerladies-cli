@@ -1,31 +1,10 @@
 import { fetchProducts } from "../client.ts";
-import type { Product, ProductVariant } from "../types.ts";
+import { loadNutritionCache } from "../nutrition.ts";
+import { loadPreferences } from "../preferences.ts";
+import type { Product, ProductVariant, NutritionData, NutritionCache, Preferences } from "../types.ts";
 
 const DEFAULT_SERVINGS = 7;
 const DEFAULT_MIN_CAL = 1000;
-
-type CalorieRule = { keywords: string[]; calories: number };
-
-const CALORIE_RULES: CalorieRule[] = [
-  { keywords: ["curry", "butter chicken", "biryani", "pad thai", "noodles"], calories: 650 },
-  { keywords: ["lasagne", "pasta", "ragu", "meatballs"], calories: 600 },
-  { keywords: ["pie", "tart", "pizza", "quesadilla", "flatbread"], calories: 550 },
-  { keywords: ["kofta", "sausage roll", "fritter", "bites", "bao"], calories: 500 },
-  { keywords: ["fish", "barramundi", "salmon", "prawn"], calories: 450 },
-  { keywords: ["soup"], calories: 350 },
-];
-
-const DEFAULT_CALORIES = 550;
-
-function estimateCalories(title: string): number {
-  const lower = title.toLowerCase();
-  for (const rule of CALORIE_RULES) {
-    for (const keyword of rule.keywords) {
-      if (lower.includes(keyword)) return rule.calories;
-    }
-  }
-  return DEFAULT_CALORIES;
-}
 
 function isMeal(product: Product): boolean {
   const lower = product.title.toLowerCase();
@@ -38,12 +17,9 @@ function isMeal(product: Product): boolean {
 }
 
 function parseServings(variant: ProductVariant): number {
-  // Match "Serves N" or "Serves N-M" (use lower bound) or "Serves N (as a side)"
   const match = variant.title.match(/serves\s+(\d+)/i);
   if (match) return parseInt(match[1]!, 10);
-  // "Individual" = 1 serving
   if (variant.title.toLowerCase() === "individual") return 1;
-  // Default Title or unrecognized = 1 serving
   return 1;
 }
 
@@ -51,13 +27,24 @@ function getAvailableVariant(product: Product): ProductVariant | undefined {
   return product.variants.find((v) => v.available);
 }
 
-function shuffle(arr: Product[]): Product[] {
-  const shuffled = [...arr];
-  for (let i = shuffled.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [shuffled[i], shuffled[j]] = [shuffled[j]!, shuffled[i]!];
+function matchesKeyword(title: string, keyword: string): boolean {
+  return title.toLowerCase().includes(keyword.toLowerCase());
+}
+
+function isExcluded(product: Product, prefs: Preferences): boolean {
+  const title = product.title.toLowerCase();
+  for (const keyword of prefs.exclude) {
+    if (title.includes(keyword.toLowerCase())) return true;
   }
-  return shuffled;
+  return false;
+}
+
+function isPreferred(product: Product, prefs: Preferences): boolean {
+  const title = product.title.toLowerCase();
+  for (const keyword of prefs.prefer) {
+    if (title.includes(keyword.toLowerCase())) return true;
+  }
+  return false;
 }
 
 type ScoredProduct = {
@@ -65,23 +52,31 @@ type ScoredProduct = {
   variant: ProductVariant;
   servings: number;
   weight: number;
-  caloriesPerServing: number;
+  nutrition: NutritionData | null;
 };
 
-function scoreProducts(available: Product[]): ScoredProduct[] {
+function scoreProducts(available: Product[], cache: NutritionCache, prefs: Preferences): ScoredProduct[] {
   const scored: ScoredProduct[] = [];
   for (const product of available) {
     const variant = getAvailableVariant(product);
     if (!variant) continue;
+
     const isBestSeller = product.tags.includes("Best Seller") || product.tags.includes("Best Sellers");
     const isNew = product.tags.includes("New");
-    const weight = isBestSeller ? 3 : isNew ? 2 : 1;
+    let weight = isBestSeller ? 3 : isNew ? 2 : 1;
+
+    if (isPreferred(product, prefs)) {
+      weight += 2;
+    }
+
+    const nutrition = cache[product.handle] ?? null;
+
     scored.push({
       product,
       variant,
       servings: parseServings(variant),
       weight,
-      caloriesPerServing: estimateCalories(product.title),
+      nutrition,
     });
   }
   return scored;
@@ -101,24 +96,27 @@ type PickedMeal = {
   product: Product;
   variant: ProductVariant;
   servings: number;
-  caloriesPerServing: number;
+  nutrition: NutritionData | null;
 };
 
 function currentDailyCal(picked: PickedMeal[], days: number): number {
   let totalCal = 0;
   for (const meal of picked) {
-    totalCal += meal.caloriesPerServing * meal.servings;
+    if (meal.nutrition) {
+      totalCal += meal.nutrition.calories * meal.servings;
+    }
   }
   return totalCal / days;
 }
 
-function pickMeals(scored: ScoredProduct[], target: number, minCalPerDay: number): PickedMeal[] {
+function pickMeals(scored: ScoredProduct[], target: number, minCalPerDay: number, maxBudget: number | null): PickedMeal[] {
   const pool = buildWeightedPool(scored);
   const picked: PickedMeal[] = [];
   const seenIds = new Set<number>();
   let totalServings = 0;
+  let totalPrice = 0;
 
-  // Shuffle to randomize picks
+  // Shuffle pool
   const shuffledPool: ScoredProduct[] = [];
   for (let i = pool.length - 1; i >= 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -126,7 +124,7 @@ function pickMeals(scored: ScoredProduct[], target: number, minCalPerDay: number
     pool[j] = pool[i]!;
   }
 
-  // Deduplicate by product id, preserving shuffle order
+  // Deduplicate by product id
   const candidates: ScoredProduct[] = [];
   for (const item of shuffledPool) {
     if (seenIds.has(item.product.id)) continue;
@@ -139,22 +137,29 @@ function pickMeals(scored: ScoredProduct[], target: number, minCalPerDay: number
 
   while (totalServings < target && remaining.length > 0) {
     const gap = target - totalServings;
-    const needsMoreCal = currentDailyCal(picked, 7) < minCalPerDay && picked.length > 0;
+    const hasNutritionData = picked.some((m) => m.nutrition !== null);
+    const needsMoreCal = hasNutritionData && currentDailyCal(picked, 7) < minCalPerDay && picked.length > 0;
 
-    // Find best candidate: exact fit > smaller than gap > smallest overshoot
     let bestIdx = -1;
     let bestScore = Infinity;
 
     for (let i = 0; i < remaining.length; i++) {
       const item = remaining[i]!;
       if (seenIds.has(item.product.id)) continue;
-      const overshoot = item.servings - gap;
-      // Prefer exact fit (0), then undershoot (negative), then small overshoot
-      let score = overshoot <= 0 ? overshoot : overshoot * 2;
-      // When below min-cal target, boost higher-calorie meals
-      if (needsMoreCal) {
-        score -= item.caloriesPerServing / 100;
+
+      // Budget check
+      if (maxBudget !== null) {
+        const itemPrice = parseFloat(item.variant.price);
+        if (totalPrice + itemPrice > maxBudget) continue;
       }
+
+      const overshoot = item.servings - gap;
+      let score = overshoot <= 0 ? overshoot : overshoot * 2;
+
+      if (needsMoreCal && item.nutrition) {
+        score -= item.nutrition.calories / 100;
+      }
+
       if (score < bestScore) {
         bestScore = score;
         bestIdx = i;
@@ -169,9 +174,10 @@ function pickMeals(scored: ScoredProduct[], target: number, minCalPerDay: number
       product: chosen.product,
       variant: chosen.variant,
       servings: chosen.servings,
-      caloriesPerServing: chosen.caloriesPerServing,
+      nutrition: chosen.nutrition,
     });
     totalServings += chosen.servings;
+    totalPrice += parseFloat(chosen.variant.price);
     remaining.splice(bestIdx, 1);
   }
 
@@ -187,13 +193,12 @@ function ensureNewItem(picked: PickedMeal[], scored: ScoredProduct[]): PickedMea
   if (newItems.length === 0) return picked;
 
   const randomNew = newItems[Math.floor(Math.random() * newItems.length)]!;
-  // Replace the last item
   const result = [...picked];
   result[result.length - 1] = {
     product: randomNew.product,
     variant: randomNew.variant,
     servings: randomNew.servings,
-    caloriesPerServing: randomNew.caloriesPerServing,
+    nutrition: randomNew.nutrition,
   };
   return result;
 }
@@ -210,7 +215,6 @@ export async function suggestCommand(args: string[]): Promise<void> {
   let target = parseFlag(args, "--servings", DEFAULT_SERVINGS);
   const minCalPerDay = parseFlag(args, "--min-cal", DEFAULT_MIN_CAL);
 
-  // Positional arg fallback for servings
   if (!args.includes("--servings") && args[0] && !args[0].startsWith("--")) {
     target = parseInt(args[0], 10);
   }
@@ -231,8 +235,11 @@ export async function suggestCommand(args: string[]): Promise<void> {
     process.exit(1);
   }
 
+  const cache = loadNutritionCache();
+  const prefs = loadPreferences();
+
   const available = result.data.products.filter(
-    (p) => p.variants.some((v) => v.available) && isMeal(p),
+    (p) => p.variants.some((v) => v.available) && isMeal(p) && !isExcluded(p, prefs),
   );
 
   if (available.length === 0) {
@@ -240,18 +247,22 @@ export async function suggestCommand(args: string[]): Promise<void> {
     return;
   }
 
-  const scored = scoreProducts(available);
-  let picked = pickMeals(scored, target, minCalPerDay);
+  const scored = scoreProducts(available, cache, prefs);
+  let picked = pickMeals(scored, target, minCalPerDay, prefs.maxBudget);
   picked = ensureNewItem(picked, scored);
 
   let totalServings = 0;
   let totalPrice = 0;
   let totalCalories = 0;
+  let hasAnyNutrition = false;
 
   for (const meal of picked) {
     totalServings += meal.servings;
     totalPrice += parseFloat(meal.variant.price);
-    totalCalories += meal.caloriesPerServing * meal.servings;
+    if (meal.nutrition) {
+      totalCalories += meal.nutrition.calories * meal.servings;
+      hasAnyNutrition = true;
+    }
   }
 
   console.log(`\n\x1b[1mWeekly Suggestion\x1b[0m (${target} servings target)\n`);
@@ -265,12 +276,30 @@ export async function suggestCommand(args: string[]): Promise<void> {
     const tagStr = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
     const titleHasServing = /serves\s+\d+/i.test(meal.product.title);
     const servingStr = meal.servings > 1 && !titleHasServing ? ` (serves ${meal.servings})` : "";
-    const calStr = `\x1b[2m~${meal.caloriesPerServing} cal/serve\x1b[0m`;
+
+    let calStr: string;
+    if (meal.nutrition) {
+      calStr = `\x1b[2m${meal.nutrition.energyKj} kJ / ${meal.nutrition.calories} cal per serve\x1b[0m`;
+    } else {
+      calStr = `\x1b[2mno nutrition data\x1b[0m`;
+    }
 
     console.log(`  ${meal.product.title}${servingStr}  $${price.toFixed(2)}  ${calStr}${tagStr}  \x1b[2m#${meal.variant.id}\x1b[0m`);
   }
 
-  const dailyCal = Math.round(totalCalories / 7);
   console.log(`\n  \x1b[1mTotal: ${totalServings} servings across ${picked.length} meals — $${totalPrice.toFixed(2)}\x1b[0m`);
-  console.log(`  \x1b[1mEst. ${totalCalories} cal total — ~${dailyCal} cal/day\x1b[0m\n`);
+
+  if (hasAnyNutrition) {
+    const dailyCal = Math.round(totalCalories / 7);
+    console.log(`  \x1b[1m${totalCalories} cal total — ~${dailyCal} cal/day\x1b[0m`);
+  }
+
+  if (prefs.exclude.length > 0) {
+    console.log(`  \x1b[2mExcluded: ${prefs.exclude.join(", ")}\x1b[0m`);
+  }
+  if (prefs.maxBudget !== null) {
+    console.log(`  \x1b[2mBudget: $${prefs.maxBudget.toFixed(2)}\x1b[0m`);
+  }
+
+  console.log();
 }
