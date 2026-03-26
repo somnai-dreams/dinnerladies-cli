@@ -4,7 +4,7 @@ import { loadPreferences } from "../preferences.ts";
 import type { Product, ProductVariant, NutritionData, NutritionCache, Preferences } from "../types.ts";
 
 const DEFAULT_SERVINGS = 7;
-const DEFAULT_MIN_CAL = 1000;
+
 
 function isMeal(product: Product): boolean {
   const lower = product.title.toLowerCase();
@@ -99,17 +99,7 @@ type PickedMeal = {
   nutrition: NutritionData | null;
 };
 
-function currentDailyCal(picked: PickedMeal[], days: number): number {
-  let totalCal = 0;
-  for (const meal of picked) {
-    if (meal.nutrition) {
-      totalCal += meal.nutrition.calories * meal.servings;
-    }
-  }
-  return totalCal / days;
-}
-
-function pickMeals(scored: ScoredProduct[], target: number, minCalPerDay: number, maxBudget: number | null): PickedMeal[] {
+function pickMeals(scored: ScoredProduct[], target: number, maxBudget: number | null): PickedMeal[] {
   const pool = buildWeightedPool(scored);
   const picked: PickedMeal[] = [];
   const seenIds = new Set<number>();
@@ -137,8 +127,6 @@ function pickMeals(scored: ScoredProduct[], target: number, minCalPerDay: number
 
   while (totalServings < target && remaining.length > 0) {
     const gap = target - totalServings;
-    const hasNutritionData = picked.some((m) => m.nutrition !== null);
-    const needsMoreCal = hasNutritionData && currentDailyCal(picked, 7) < minCalPerDay && picked.length > 0;
 
     let bestIdx = -1;
     let bestScore = Infinity;
@@ -154,11 +142,7 @@ function pickMeals(scored: ScoredProduct[], target: number, minCalPerDay: number
       }
 
       const overshoot = item.servings - gap;
-      let score = overshoot <= 0 ? overshoot : overshoot * 2;
-
-      if (needsMoreCal && item.nutrition) {
-        score -= item.nutrition.calories / 100;
-      }
+      const score = overshoot <= 0 ? overshoot : overshoot * 2;
 
       if (score < bestScore) {
         bestScore = score;
@@ -213,7 +197,6 @@ function parseFlag(args: string[], flag: string, fallback: number): number {
 
 export async function suggestCommand(args: string[]): Promise<void> {
   let target = parseFlag(args, "--servings", DEFAULT_SERVINGS);
-  const minCalPerDay = parseFlag(args, "--min-cal", DEFAULT_MIN_CAL);
 
   if (!args.includes("--servings") && args[0] && !args[0].startsWith("--")) {
     target = parseInt(args[0], 10);
@@ -221,11 +204,6 @@ export async function suggestCommand(args: string[]): Promise<void> {
 
   if (isNaN(target) || target < 1) {
     console.error("Invalid servings target.");
-    process.exit(1);
-  }
-
-  if (isNaN(minCalPerDay) || minCalPerDay < 0) {
-    console.error("Invalid --min-cal value.");
     process.exit(1);
   }
 
@@ -248,7 +226,7 @@ export async function suggestCommand(args: string[]): Promise<void> {
   }
 
   const scored = scoreProducts(available, cache, prefs);
-  let picked = pickMeals(scored, target, minCalPerDay, prefs.maxBudget);
+  let picked = pickMeals(scored, target, prefs.maxBudget);
   picked = ensureNewItem(picked, scored);
 
   let totalServings = 0;
